@@ -4,20 +4,11 @@ local TweenService = game:GetService("TweenService")
 local TextService = game:GetService("TextService")
 
 local Library = {}
-Library.Version = "1.1"
+Library.Version = "1.2"
 
 local activeWindow
 local activeWindowDisposer
 local GUI_NAMES = { "MateCatLibraryGui", "MateCatLibraryNotifications" }
-
-local function missing(expectedType, value, fallback)
-	if type(value) == expectedType then
-		return value
-	end
-	return fallback
-end
-
-local gethuiFunction = missing("function", gethui or get_hidden_gui)
 
 local function clamp(value, minimum, maximum)
 	value = tonumber(value) or minimum
@@ -190,8 +181,12 @@ local function makeStroke(color, thickness)
 end
 
 local function getGuiParent()
-	if gethuiFunction then
-		local ok, container = pcall(gethuiFunction)
+	local guiFunction = gethui
+	if type(guiFunction) ~= "function" then
+		guiFunction = get_hidden_gui
+	end
+	if type(guiFunction) == "function" then
+		local ok, container = pcall(guiFunction)
 		if ok and typeof(container) == "Instance" then
 			return container
 		end
@@ -248,39 +243,77 @@ local function createWindow(config)
 	}
 	local main
 	local tabBindings = {}
+	local function isBindingVisible(binding)
+		return not window.destroyed
+			and main ~= nil
+			and main.Visible
+			and window.gui ~= nil
+			and window.gui.Enabled
+			and binding.label:IsDescendantOf(binding.page)
+			and binding.page.Visible
+			and window.CurrentTab ~= nil
+			and window.CurrentTab.Page == binding.page
+	end
+	local function updateBindingLabel(binding, ...)
+		if not binding.active or not binding.label.Parent or not isBindingVisible(binding) then
+			return
+		end
+		local ok, value = pcall(binding.formatter, ...)
+		if ok and value ~= nil and binding.active and binding.label.Parent and isBindingVisible(binding) then
+			binding.label.Text = tostring(value)
+		elseif not ok then
+			warn("[Mate Cat Library] label update error: " .. tostring(value))
+		end
+	end
+	local function stopBinding(binding)
+		binding.active = false
+		if binding.connection then
+			binding.connection:Disconnect()
+			binding.connection = nil
+		end
+		if binding.thread then
+			pcall(task.cancel, binding.thread)
+			binding.thread = nil
+		end
+	end
 	local function refreshTabBindings()
 		for _, binding in ipairs(tabBindings) do
-			local shouldConnect = not window.destroyed
-				and main
-				and main.Visible
-				and window.CurrentTab
-				and window.CurrentTab.Page == binding.page
-			if shouldConnect and not binding.connection then
-				local ok, connection = pcall(function()
-					return binding.signal:Connect(function(...)
-						if not binding.connection or not binding.label.Parent then
-							return
+			local shouldRun = isBindingVisible(binding)
+			if shouldRun and not binding.active then
+				binding.active = true
+				if binding.kind == "event" then
+					local ok, connection = pcall(function()
+						return binding.source:Connect(function(...)
+							updateBindingLabel(binding, ...)
+						end)
+					end)
+					if ok then
+						binding.connection = connection
+					else
+						binding.active = false
+						warn("[Mate Cat Library] label event connect error: " .. tostring(connection))
+					end
+				else
+					binding.thread = task.spawn(function()
+						while binding.active and isBindingVisible(binding) do
+							task.wait(binding.interval)
+							updateBindingLabel(binding)
 						end
-						local success, value = pcall(binding.formatter, ...)
-						if success and value ~= nil and binding.label.Parent then
-							binding.label.Text = tostring(value)
-						elseif not success then
-							warn("[Mate Cat Library] label event error: " .. tostring(value))
+						if binding.thread == coroutine.running() then
+							binding.thread = nil
 						end
 					end)
-				end)
-				if ok then
-					binding.connection = connection
-					if binding.getInitial then
-						local initialOk, value = pcall(binding.getInitial)
-						if initialOk and value ~= nil and binding.label.Parent then
-							binding.label.Text = tostring(value)
-						end
-					end
 				end
-			elseif not shouldConnect and binding.connection then
-				binding.connection:Disconnect()
-				binding.connection = nil
+				if binding.active and binding.getInitial then
+					local initialOk, value = pcall(binding.getInitial)
+					if initialOk and value ~= nil and binding.label.Parent and isBindingVisible(binding) then
+						binding.label.Text = tostring(value)
+					end
+				elseif binding.active and binding.kind == "poll" then
+					updateBindingLabel(binding)
+				end
+			elseif not shouldRun and binding.active then
+				stopBinding(binding)
 			end
 		end
 	end
@@ -609,6 +642,7 @@ local function createWindow(config)
 			}),
 		})
 		page.Parent = pageContainer
+		tabMaid:Add(page:GetPropertyChangedSignal("Visible"):Connect(refreshTabBindings))
 		local refreshPage = bindCanvasSize(tabMaid, page, pageLayout, 16)
 		tabMaid:Add(tabButton)
 		tabMaid:Add(page)
@@ -627,7 +661,6 @@ local function createWindow(config)
 			tabButton.TextColor3 = Color3.fromRGB(10, 10, 10)
 			page.Visible = true
 			refreshPage()
-			refreshTabBindings()
 		end
 		tabMaid:Add(tabButton.Activated:Connect(selectTab))
 		if not self.CurrentTab then
@@ -665,18 +698,34 @@ local function createWindow(config)
 					label.Text = string.upper(tostring(value or ""))
 				end
 			end
+			-- Connect accepts an RBXScriptSignal or a polling interval in seconds.
+			-- Polling is clamped to at least 0.01s and pauses outside the visible tab.
 			function labelApi:Connect(signal, formatter, getInitial)
-				if typeof(signal) ~= "RBXScriptSignal" or type(formatter) ~= "function" then
-					warn("[Mate Cat Library] Label:Connect expects an RBXScriptSignal and formatter function")
+				local kind
+				local interval
+				if typeof(signal) == "RBXScriptSignal" then
+					kind = "event"
+				elseif type(signal) == "number" and signal == signal and signal < math.huge then
+					kind = "poll"
+					interval = math.max(0.01, signal)
+				end
+				if not kind or type(formatter) ~= "function" then
+					warn(
+						"[Mate Cat Library] Label:Connect expects an RBXScriptSignal or interval seconds, plus a formatter"
+					)
 					return { Disconnect = function() end }
 				end
 				local binding = {
 					page = page,
 					label = label,
-					signal = signal,
+					source = signal,
+					kind = kind,
+					interval = interval,
 					formatter = formatter,
 					getInitial = type(getInitial) == "function" and getInitial or nil,
 					connection = nil,
+					thread = nil,
+					active = false,
 				}
 				table.insert(tabBindings, binding)
 				local disconnected = false
@@ -686,9 +735,14 @@ local function createWindow(config)
 						return
 					end
 					disconnected = true
-					if binding.connection then
-						binding.connection:Disconnect()
-						binding.connection = nil
+					stopBinding(binding)
+					if binding.destroyingConnection then
+						binding.destroyingConnection:Disconnect()
+						binding.destroyingConnection = nil
+					end
+					if binding.ancestryConnection then
+						binding.ancestryConnection:Disconnect()
+						binding.ancestryConnection = nil
 					end
 					for index = #tabBindings, 1, -1 do
 						if tabBindings[index] == binding then
@@ -697,11 +751,18 @@ local function createWindow(config)
 						end
 					end
 				end
+				binding.destroyingConnection = label.Destroying:Connect(function()
+					handle:Disconnect()
+				end)
+				binding.ancestryConnection = label.AncestryChanged:Connect(refreshTabBindings)
 				tabMaid:Add(function()
 					handle:Disconnect()
 				end)
 				refreshTabBindings()
 				return handle
+			end
+			function labelApi:Poll(interval, formatter, getInitial)
+				return self:Connect(interval, formatter, getInitial)
 			end
 			labelApi.Bind = labelApi.Connect
 			return labelApi
@@ -848,18 +909,41 @@ local function createWindow(config)
 		end
 
 		-- ---------- Dropdown ----------
-		function tab:Dropdown(text, options, default, callback, subLabel)
-			options = type(options) == "table" and options or {}
-			local selected = default
-			local foundDefault = false
-			for _, item in ipairs(options) do
-				if item == selected then
-					foundDefault = true
-					break
+		function tab:Dropdown(text, options, default, callback, subLabel, multiSelect)
+			local sourceOptions = type(options) == "table" and options or {}
+			options = {}
+			local initialOptionSet = {}
+			for _, option in ipairs(sourceOptions) do
+				if not initialOptionSet[option] then
+					initialOptionSet[option] = true
+					table.insert(options, option)
 				end
 			end
-			if not foundDefault then
-				selected = options[1] or "Chưa chọn"
+			multiSelect = multiSelect == true
+			local selected = default
+			local selectedItems = {}
+			local foundDefault = false
+			if multiSelect then
+				if type(default) == "table" then
+					for _, item in ipairs(default) do
+						for _, option in ipairs(options) do
+							if item == option then
+								selectedItems[option] = true
+								break
+							end
+						end
+					end
+				end
+			else
+				for _, item in ipairs(options) do
+					if item == selected then
+						foundDefault = true
+						break
+					end
+				end
+				if not foundDefault then
+					selected = options[1] or "Chưa chọn"
+				end
 			end
 
 			local expanded = false
@@ -908,6 +992,29 @@ local function createWindow(config)
 				TextTruncate = Enum.TextTruncate.AtEnd,
 			})
 			valueLabel.Parent = header
+			local function getSelectionArray()
+				local values = {}
+				for _, option in ipairs(options) do
+					if selectedItems[option] then
+						table.insert(values, option)
+					end
+				end
+				return values
+			end
+			local function updateValueLabel()
+				if multiSelect then
+					local values = {}
+					for _, option in ipairs(options) do
+						if selectedItems[option] then
+							table.insert(values, tostring(option))
+						end
+					end
+					valueLabel.Text = #values > 0 and table.concat(values, ", ") or "Chưa chọn"
+				else
+					valueLabel.Text = tostring(selected)
+				end
+			end
+			updateValueLabel()
 
 			local listLayout = create("UIListLayout", {
 				Padding = UDim.new(0, 2),
@@ -921,6 +1028,7 @@ local function createWindow(config)
 				ScrollBarThickness = 2,
 				ScrollBarImageColor3 = theme,
 				BorderSizePixel = 0,
+				Visible = false,
 			}, { listLayout, makeCorner(4) })
 			list.Parent = root
 			local subNote = makeSubLabel(root, subLabel, 125, noteHeight)
@@ -929,45 +1037,72 @@ local function createWindow(config)
 			local itemButtons = {}
 			local function render()
 				for item, button in pairs(itemButtons) do
-					local isSelected = item == selected
+					local isSelected
+					if multiSelect then
+						isSelected = selectedItems[item] == true
+					else
+						isSelected = item == selected
+					end
 					button.BackgroundColor3 = isSelected and theme or Color3.fromRGB(25, 25, 25)
 					button.TextColor3 = isSelected and Color3.fromRGB(10, 10, 10) or Color3.fromRGB(210, 210, 210)
 				end
 			end
+			local optionMaid
+			local choose
+			local function rebuildOptions()
+				if optionMaid then
+					controlMaid:Remove(optionMaid)
+					optionMaid:Cleanup()
+				end
+				optionMaid = newMaid()
+				controlMaid:Add(optionMaid)
+				itemButtons = {}
+				for index, option in ipairs(options) do
+					local itemButton = create("TextButton", {
+						BackgroundColor3 = Color3.fromRGB(25, 25, 25),
+						Size = UDim2.new(1, 0, 0, 26),
+						Text = tostring(option),
+						TextColor3 = Color3.fromRGB(210, 210, 210),
+						Font = Enum.Font.Gotham,
+						TextSize = 13,
+						AutoButtonColor = false,
+						LayoutOrder = index,
+					}, { makeCorner(3) })
+					itemButton.Parent = list
+					itemButtons[option] = itemButton
+					optionMaid:Add(itemButton)
+					optionMaid:Add(itemButton.Activated:Connect(function()
+						choose(option)
+					end))
+				end
+				render()
+			end
 
-			local function choose(item)
+			choose = function(item)
 				if destroyed then
 					return
 				end
-				selected = item
-				valueLabel.Text = tostring(item)
-				expanded = false
-				root.Size = UDim2.new(1, -16, 0, collapsedHeight)
-				if subNote then
-					subNote.Position = UDim2.new(0, 10, 0, 39)
+				if multiSelect then
+					if selectedItems[item] then
+						selectedItems[item] = nil
+					else
+						selectedItems[item] = true
+					end
+				else
+					selected = item
+					expanded = false
+					list.Visible = false
+					root.Size = UDim2.new(1, -16, 0, collapsedHeight)
+					if subNote then
+						subNote.Position = UDim2.new(0, 10, 0, 39)
+					end
 				end
+				updateValueLabel()
 				render()
-				safeCallback(callback, selected)
+				safeCallback(callback, multiSelect and getSelectionArray() or selected)
 			end
 
-			for index, option in ipairs(options) do
-				local itemButton = create("TextButton", {
-					BackgroundColor3 = Color3.fromRGB(25, 25, 25),
-					Size = UDim2.new(1, 0, 0, 26),
-					Text = tostring(option),
-					TextColor3 = Color3.fromRGB(210, 210, 210),
-					Font = Enum.Font.Gotham,
-					TextSize = 13,
-					AutoButtonColor = false,
-					LayoutOrder = index,
-				}, { makeCorner(3) })
-				itemButton.Parent = list
-				itemButtons[option] = itemButton
-				controlMaid:Add(itemButton)
-				controlMaid:Add(itemButton.Activated:Connect(function()
-					choose(option)
-				end))
-			end
+			rebuildOptions()
 
 			controlMaid:Add(root)
 			controlMaid:Add(header.Activated:Connect(function()
@@ -975,6 +1110,7 @@ local function createWindow(config)
 					return
 				end
 				expanded = not expanded
+				list.Visible = expanded
 				root.Size = UDim2.new(1, -16, 0, expanded and expandedHeight or collapsedHeight)
 				if subNote then
 					subNote.Position = UDim2.new(0, 10, 0, expanded and 125 or 39)
@@ -990,18 +1126,110 @@ local function createWindow(config)
 				end
 				return false
 			end
+			local function setOptions(newOptions)
+				if destroyed or type(newOptions) ~= "table" then
+					return false
+				end
+				local refreshed = {}
+				for _, option in ipairs(newOptions) do
+					local duplicate = false
+					for _, existing in ipairs(refreshed) do
+						if existing == option then
+							duplicate = true
+							break
+						end
+					end
+					if not duplicate then
+						table.insert(refreshed, option)
+					end
+				end
+				options = refreshed
+				if multiSelect then
+					local retained = {}
+					for _, option in ipairs(options) do
+						if selectedItems[option] then
+							retained[option] = true
+						end
+					end
+					selectedItems = retained
+				elseif not contains(selected) then
+					selected = options[1] or "Chưa chọn"
+				end
+				rebuildOptions()
+				updateValueLabel()
+				return true
+			end
 
 			return {
 				Set = function(_, value)
-					if not destroyed and contains(value) then
-						choose(value)
+					if destroyed then
+						return false
 					end
+					if multiSelect then
+						if type(value) ~= "table" then
+							return false
+						end
+						selectedItems = {}
+						for _, item in ipairs(value) do
+							if contains(item) then
+								selectedItems[item] = true
+							end
+						end
+						updateValueLabel()
+						render()
+						safeCallback(callback, getSelectionArray())
+						return true
+					elseif contains(value) then
+						choose(value)
+						return true
+					end
+					return false
 				end,
 				Get = function()
 					if destroyed then
 						return nil
 					end
+					if multiSelect then
+						return getSelectionArray()
+					end
 					return selected
+				end,
+				SetOptions = function(_, newOptions)
+					return setOptions(newOptions)
+				end,
+				Refresh = function(_, newOptions)
+					return setOptions(newOptions)
+				end,
+				AddOption = function(_, option)
+					if destroyed or option == nil or contains(option) then
+						return false
+					end
+					table.insert(options, option)
+					if not multiSelect and not contains(selected) then
+						selected = option
+					end
+					rebuildOptions()
+					updateValueLabel()
+					return true
+				end,
+				RemoveOption = function(_, option)
+					if destroyed then
+						return false
+					end
+					for index, current in ipairs(options) do
+						if current == option then
+							table.remove(options, index)
+							if multiSelect then
+								selectedItems[option] = nil
+							elseif selected == option then
+								selected = options[1] or "Chưa chọn"
+							end
+							rebuildOptions()
+							updateValueLabel()
+							return true
+						end
+					end
+					return false
 				end,
 				Destroy = function()
 					if destroyed then
