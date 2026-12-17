@@ -3,10 +3,12 @@ local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 
 local Library = {}
-Library.Version = "1.0"
+Library.Version = "1.1"
 
 local activeWindow
+local activeWindowDisposer
 local GUI_NAMES = { "MateCatLibraryGui", "MateCatLibraryNotifications" }
+local gethuiFunction = gethui or get_hidden_gui
 
 local function clamp(value, minimum, maximum)
 	value = tonumber(value) or minimum
@@ -20,9 +22,6 @@ local function safeCallback(callback, ...)
 	local ok, err = pcall(callback, ...)
 	if not ok then
 		warn("[Mate Cat Library] callback error: " .. tostring(err))
-		pcall(function() 
-			window:Notify("[Mate Cat Library] callback error", tostring(err), 3.69) 
-		end)
 	end
 end
 
@@ -57,16 +56,26 @@ local function newMaid()
 		elseif type(resource) == "thread" then
 			pcall(task.cancel, resource)
 		elseif typeof(resource) == "RBXScriptConnection" then
-			pcall(function() resource:Disconnect() end)
+			pcall(function()
+				resource:Disconnect()
+			end)
 		elseif typeof(resource) == "Instance" then
-			pcall(function() resource:Destroy() end)
+			pcall(function()
+				resource:Destroy()
+			end)
 		elseif type(resource) == "table" then
 			if type(resource.Cleanup) == "function" then
-				pcall(function() resource:Cleanup() end)
+				pcall(function()
+					resource:Cleanup()
+				end)
 			elseif type(resource.Disconnect) == "function" then
-				pcall(function() resource:Disconnect() end)
+				pcall(function()
+					resource:Disconnect()
+				end)
 			elseif type(resource.Destroy) == "function" then
-				pcall(function() resource:Destroy() end)
+				pcall(function()
+					resource:Destroy()
+				end)
 			end
 		end
 	end
@@ -114,7 +123,10 @@ local function makeDraggable(maid, dragObject, moveObject)
 	end))
 
 	maid:Add(dragObject.InputChanged:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		if
+			input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch
+		then
 			dragInput = input
 		end
 	end))
@@ -138,8 +150,10 @@ local function makeDraggable(maid, dragObject, moveObject)
 	end))
 
 	maid:Add(UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1
-			or (input.UserInputType == Enum.UserInputType.Touch and input == dragInput) then
+		if
+			input.UserInputType == Enum.UserInputType.MouseButton1
+			or (input.UserInputType == Enum.UserInputType.Touch and input == dragInput)
+		then
 			dragging = false
 			dragInput = nil
 		end
@@ -166,22 +180,13 @@ local function makeStroke(color, thickness)
 	return create("UIStroke", { Color = color, Thickness = thickness or 1 })
 end
 
-local function getGuiContainer()
-	-- Thử lấy CoreGui; nếu không có quyền ghi thì fallback PlayerGui.
-	local ok, coreGui = pcall(function()
-		return game:GetService("CoreGui")
-	end)
-	if ok and coreGui then
-		local test = Instance.new("Folder")
-		local parentOk = pcall(function()
-			test.Parent = coreGui
-		end)
-		test:Destroy()
-		if parentOk then
-			return coreGui
+local function getGuiParent()
+	if gethuiFunction then
+		local ok, container = pcall(gethuiFunction)
+		if ok and typeof(container) == "Instance" then
+			return container
 		end
 	end
-
 	local player = Players.LocalPlayer
 	if not player then
 		error("Mate Cat Library must be required from a client (no LocalPlayer available)")
@@ -199,6 +204,8 @@ local function cleanupOldGuisIn(container)
 end
 
 local function cleanupOldGuis()
+	local activeContainer = getGuiParent()
+	pcall(cleanupOldGuisIn, activeContainer)
 	local coreOk, coreGui = pcall(function()
 		return game:GetService("CoreGui")
 	end)
@@ -217,8 +224,8 @@ end
 
 local function createWindow(config)
 	config = type(config) == "table" and config or {}
-	local container = getGuiContainer()
-	cleanupOldGuis()
+	local container = getGuiParent()
+	pcall(cleanupOldGuis)
 
 	local theme = typeof(config.Color) == "Color3" and config.Color or Color3.fromRGB(0, 220, 130)
 	local maid = newMaid()
@@ -230,6 +237,55 @@ local function createWindow(config)
 		maid = maid,
 		destroyed = false,
 	}
+	local main
+	local tabBindings = {}
+	local function refreshTabBindings()
+		for _, binding in ipairs(tabBindings) do
+			local shouldConnect = not window.destroyed
+				and main
+				and main.Visible
+				and window.CurrentTab
+				and window.CurrentTab.Page == binding.page
+			if shouldConnect and not binding.connection then
+				local ok, connection = pcall(function()
+					return binding.signal:Connect(function(...)
+						if not binding.connection or not binding.label.Parent then
+							return
+						end
+						local success, value = pcall(binding.formatter, ...)
+						if success and value ~= nil and binding.label.Parent then
+							binding.label.Text = tostring(value)
+						elseif not success then
+							warn("[Mate Cat Library] label event error: " .. tostring(value))
+						end
+					end)
+				end)
+				if ok then
+					binding.connection = connection
+					if binding.getInitial then
+						local initialOk, value = pcall(binding.getInitial)
+						if initialOk and value ~= nil and binding.label.Parent then
+							binding.label.Text = tostring(value)
+						end
+					end
+				end
+			elseif not shouldConnect and binding.connection then
+				binding.connection:Disconnect()
+				binding.connection = nil
+			end
+		end
+	end
+	local function disposeWindow(target)
+		if target.destroyed then
+			return
+		end
+		target.destroyed = true
+		target.maid:Cleanup()
+		if activeWindow == target then
+			activeWindow = nil
+			activeWindowDisposer = nil
+		end
+	end
 
 	-- ---------- Main ScreenGui ----------
 	local screen = create("ScreenGui", {
@@ -241,16 +297,19 @@ local function createWindow(config)
 	screen.Parent = container
 	window.gui = screen
 	maid:Add(screen)
+	maid:Add(screen:GetPropertyChangedSignal("Enabled"):Connect(refreshTabBindings))
 
-	local main = create("Frame", {
+	main = create("Frame", {
 		Name = "Main",
 		BackgroundColor3 = Color3.fromRGB(18, 18, 18),
 		Size = UDim2.fromOffset(500, 350),
 		Position = UDim2.new(0.5, 0, 0.5, 0),
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		ClipsDescendants = true,
+		Visible = false,
 	}, { makeCorner(6), makeStroke(theme, 1) })
 	main.Parent = screen
+	maid:Add(main:GetPropertyChangedSignal("Visible"):Connect(refreshTabBindings))
 
 	local top = create("Frame", {
 		Name = "TopBar",
@@ -294,6 +353,7 @@ local function createWindow(config)
 	maid:Add(floatButton.Activated:Connect(function()
 		if not window.destroyed then
 			main.Visible = not main.Visible
+			refreshTabBindings()
 		end
 	end))
 
@@ -311,11 +371,14 @@ local function createWindow(config)
 		ScrollBarThickness = 2,
 		ScrollBarImageColor3 = theme,
 		BorderSizePixel = 0,
-	}, { tabLayout, create("UIPadding", {
-		PaddingTop = UDim.new(0, 7),
-		PaddingLeft = UDim.new(0, 6),
-		PaddingRight = UDim.new(0, 6),
-	}) })
+	}, {
+		tabLayout,
+		create("UIPadding", {
+			PaddingTop = UDim.new(0, 7),
+			PaddingLeft = UDim.new(0, 6),
+			PaddingRight = UDim.new(0, 6),
+		}),
+	})
 	tabContainer.Parent = main
 	bindCanvasSize(maid, tabContainer, tabLayout, 8)
 
@@ -343,16 +406,71 @@ local function createWindow(config)
 		Position = UDim2.new(1, -16, 0, 18),
 		AnchorPoint = Vector2.new(1, 0),
 		Size = UDim2.new(0, 300, 1, -36),
-	}, { create("UIListLayout", {
-		Padding = UDim.new(0, 8),
-		VerticalAlignment = Enum.VerticalAlignment.Bottom,
-		HorizontalAlignment = Enum.HorizontalAlignment.Right,
-	}) })
+	}, {
+		create("UIListLayout", {
+			Padding = UDim.new(0, 8),
+			VerticalAlignment = Enum.VerticalAlignment.Bottom,
+			HorizontalAlignment = Enum.HorizontalAlignment.Right,
+		}),
+	})
 	notificationContainer.Parent = notificationGui
+	local notificationsByContent = {}
+
+	local function forgetNotification(key, card)
+		if key and notificationsByContent[key] == card then
+			notificationsByContent[key] = nil
+		end
+		maid:Remove(card)
+		if card and card.Parent then
+			card:Destroy()
+		end
+	end
+
+	local function scheduleNotificationExpiry(key, card)
+		local remaining = math.max(0, (card:GetAttribute("MateCatExpiresAt") or os.clock()) - os.clock())
+		local generation = (card:GetAttribute("MateCatTimerGeneration") or 0) + 1
+		card:SetAttribute("MateCatTimerGeneration", generation)
+		local timer
+		timer = task.delay(remaining, function()
+			maid:Remove(timer)
+			if not card.Parent or card:GetAttribute("MateCatTimerGeneration") ~= generation then
+				return
+			end
+			local left = (card:GetAttribute("MateCatExpiresAt") or os.clock()) - os.clock()
+			if left > 0 then
+				scheduleNotificationExpiry(key, card)
+			else
+				forgetNotification(key, card)
+			end
+		end)
+		maid:Add(timer)
+	end
 
 	function window:Notify(title, description, duration)
 		if self.destroyed then
 			return
+		end
+		local titleText = tostring(title or "Thông báo")
+		local descriptionText = tostring(description or "")
+		local lifetime = math.max(0, tonumber(duration) or 3)
+		local contentKey = tostring(#titleText)
+			.. ":"
+			.. titleText
+			.. tostring(#descriptionText)
+			.. ":"
+			.. descriptionText
+		local now = os.clock()
+		local existing = notificationsByContent[contentKey]
+		if existing and existing.Parent then
+			local oldExpiry = existing:GetAttribute("MateCatExpiresAt") or now
+			if oldExpiry - now < lifetime - 0.01 then
+				existing:SetAttribute("MateCatExpiresAt", now + lifetime)
+				scheduleNotificationExpiry(contentKey, existing)
+			end
+			return existing
+		end
+		if existing then
+			notificationsByContent[contentKey] = nil
 		end
 		local cards = {}
 		for _, child in ipairs(notificationContainer:GetChildren()) do
@@ -361,20 +479,22 @@ local function createWindow(config)
 			end
 		end
 		while #cards >= 8 do
-			cards[1]:Destroy()
+			local oldest = cards[1]
+			forgetNotification(oldest:GetAttribute("MateCatContentKey"), oldest)
 			table.remove(cards, 1)
 		end
 
 		local card = create("Frame", {
 			BackgroundColor3 = Color3.fromRGB(20, 20, 20),
-			Size = UDim2.new(1, 0, 0, 62),
+			Size = UDim2.new(1, 0, 0, 66),
 		}, {
-			makeCorner(5), makeStroke(theme, 1),
+			makeCorner(5),
+			makeStroke(theme, 1),
 			create("TextLabel", {
 				BackgroundTransparency = 1,
 				Position = UDim2.fromOffset(10, 5),
-				Size = UDim2.new(1, -20, 0, 22),
-				Text = tostring(title or "Thông báo"),
+				Size = UDim2.new(1, -42, 0, 22),
+				Text = titleText,
 				TextColor3 = theme,
 				Font = Enum.Font.GothamBold,
 				TextSize = 15,
@@ -383,8 +503,8 @@ local function createWindow(config)
 			create("TextLabel", {
 				BackgroundTransparency = 1,
 				Position = UDim2.fromOffset(10, 28),
-				Size = UDim2.new(1, -20, 0, 28),
-				Text = tostring(description or ""),
+				Size = UDim2.new(1, -20, 0, 32),
+				Text = descriptionText,
 				TextColor3 = Color3.fromRGB(205, 205, 205),
 				Font = Enum.Font.Gotham,
 				TextSize = 12,
@@ -393,20 +513,28 @@ local function createWindow(config)
 				TextYAlignment = Enum.TextYAlignment.Top,
 			}),
 		})
+		card:SetAttribute("MateCatContentKey", contentKey)
+		card:SetAttribute("MateCatExpiresAt", now + lifetime)
 		card.Parent = notificationContainer
+		notificationsByContent[contentKey] = card
 		maid:Add(card)
-
-		local thread
-		thread = task.delay(math.max(0, tonumber(duration) or 3), function()
-			if card.Parent then
-				card:Destroy()
-			end
-			maid:Remove(card)
-			if thread then
-				maid:Remove(thread)
-			end
-		end)
-		maid:Add(thread)
+		local closeButton = create("TextButton", {
+			Name = "Close",
+			BackgroundTransparency = 1,
+			Position = UDim2.new(1, -29, 0, 3),
+			Size = UDim2.fromOffset(24, 24),
+			Text = "×",
+			TextColor3 = Color3.fromRGB(230, 230, 230),
+			Font = Enum.Font.GothamBold,
+			TextSize = 20,
+			AutoButtonColor = false,
+		})
+		closeButton.Parent = card
+		maid:Add(closeButton.Activated:Connect(function()
+			forgetNotification(contentKey, card)
+		end))
+		scheduleNotificationExpiry(contentKey, card)
+		return card
 	end
 
 	-- ---------- Tab API ----------
@@ -435,18 +563,25 @@ local function createWindow(config)
 			HorizontalAlignment = Enum.HorizontalAlignment.Center,
 			SortOrder = Enum.SortOrder.LayoutOrder,
 		})
-		local page = create("ScrollingFrame", {
-			BackgroundTransparency = 1,
-			Size = UDim2.new(1, 0, 1, 0),
-			CanvasSize = UDim2.new(),
-			ScrollBarThickness = 3,
-			ScrollBarImageColor3 = theme,
-			BorderSizePixel = 0,
-			Visible = false,
-		}, { pageLayout, create("UIPadding", {
-			PaddingTop = UDim.new(0, 8),
-			PaddingBottom = UDim.new(0, 8),
-		}) })
+		local page = create(
+			"ScrollingFrame",
+			{
+				BackgroundTransparency = 1,
+				Size = UDim2.new(1, 0, 1, 0),
+				CanvasSize = UDim2.new(),
+				ScrollBarThickness = 3,
+				ScrollBarImageColor3 = theme,
+				BorderSizePixel = 0,
+				Visible = false,
+			},
+			{
+				pageLayout,
+				create("UIPadding", {
+					PaddingTop = UDim.new(0, 8),
+					PaddingBottom = UDim.new(0, 8),
+				}),
+			}
+		)
 		page.Parent = pageContainer
 		local refreshPage = bindCanvasSize(tabMaid, page, pageLayout, 16)
 		tabMaid:Add(tabButton)
@@ -466,6 +601,7 @@ local function createWindow(config)
 			tabButton.TextColor3 = Color3.fromRGB(10, 10, 10)
 			page.Visible = true
 			refreshPage()
+			refreshTabBindings()
 		end
 		tabMaid:Add(tabButton.Activated:Connect(selectTab))
 		if not self.CurrentTab then
@@ -497,26 +633,97 @@ local function createWindow(config)
 			line.Parent = section
 			section.Parent = page
 			tabMaid:Add(section)
-			return { Set = function(_, value)
+			local labelApi = { Instance = label }
+			function labelApi:Set(value)
 				if label.Parent then
 					label.Text = string.upper(tostring(value or ""))
 				end
-			end }
+			end
+			function labelApi:Connect(signal, formatter, getInitial)
+				if typeof(signal) ~= "RBXScriptSignal" or type(formatter) ~= "function" then
+					warn("[Mate Cat Library] Label:Connect expects an RBXScriptSignal and formatter function")
+					return { Disconnect = function() end }
+				end
+				local binding = {
+					page = page,
+					label = label,
+					signal = signal,
+					formatter = formatter,
+					getInitial = type(getInitial) == "function" and getInitial or nil,
+					connection = nil,
+				}
+				table.insert(tabBindings, binding)
+				local disconnected = false
+				local handle = {}
+				function handle:Disconnect()
+					if disconnected then
+						return
+					end
+					disconnected = true
+					if binding.connection then
+						binding.connection:Disconnect()
+						binding.connection = nil
+					end
+					for index = #tabBindings, 1, -1 do
+						if tabBindings[index] == binding then
+							table.remove(tabBindings, index)
+							break
+						end
+					end
+				end
+				tabMaid:Add(function()
+					handle:Disconnect()
+				end)
+				refreshTabBindings()
+				return handle
+			end
+			labelApi.Bind = labelApi.Connect
+			return labelApi
+		end
+
+		local function makeSubLabel(parent, text, y, height)
+			if text == nil or tostring(text) == "" then
+				return nil
+			end
+			local note = create("TextLabel", {
+				Name = "SubLabel",
+				BackgroundTransparency = 1,
+				Position = UDim2.new(0, 10, 0, y),
+				Size = UDim2.new(1, -20, 0, height or 18),
+				Text = tostring(text),
+				TextColor3 = Color3.fromRGB(155, 155, 155),
+				Font = Enum.Font.Gotham,
+				TextSize = 11,
+				TextWrapped = true,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				TextYAlignment = Enum.TextYAlignment.Top,
+			})
+			note.Parent = parent
+			return note
 		end
 
 		-- ---------- Button ----------
-		function tab:Button(text, callback)
+		function tab:Button(text, callback, subLabel)
+			local controlMaid = newMaid()
+			tabMaid:Add(controlMaid)
+			local hasSubLabel = subLabel ~= nil and tostring(subLabel) ~= ""
+			local root = create("Frame", {
+				BackgroundTransparency = 1,
+				Size = UDim2.new(1, -16, 0, hasSubLabel and 56 or 36),
+			})
+			root.Parent = page
 			local button = create("TextButton", {
 				BackgroundColor3 = Color3.fromRGB(30, 30, 30),
-				Size = UDim2.new(1, -16, 0, 36),
+				Size = UDim2.new(1, 0, 0, 36),
 				Text = tostring(text or "Button"),
 				TextColor3 = Color3.fromRGB(225, 225, 225),
 				Font = Enum.Font.Gotham,
 				TextSize = 14,
 				AutoButtonColor = false,
 			}, { makeCorner(5), makeStroke(Color3.fromRGB(52, 52, 52), 1) })
-			button.Parent = page
-			tabMaid:Add(button)
+			button.Parent = root
+			makeSubLabel(root, subLabel, 39, 16)
+			controlMaid:Add(root)
 			tabMaid:Add(button.Activated:Connect(function()
 				if window.destroyed then
 					return
@@ -531,18 +738,24 @@ local function createWindow(config)
 		end
 
 		-- ---------- Toggle ----------
-		function tab:Toggle(text, default, callback)
+		function tab:Toggle(text, default, callback, subLabel)
 			local state = default == true
 			local controlMaid = newMaid()
 			tabMaid:Add(controlMaid)
+			local hasSubLabel = subLabel ~= nil and tostring(subLabel) ~= ""
+			local root = create("Frame", {
+				BackgroundTransparency = 1,
+				Size = UDim2.new(1, -16, 0, hasSubLabel and 56 or 36),
+			})
+			root.Parent = page
 
 			local button = create("TextButton", {
 				BackgroundColor3 = Color3.fromRGB(30, 30, 30),
-				Size = UDim2.new(1, -16, 0, 36),
+				Size = UDim2.new(1, 0, 0, 36),
 				Text = "",
 				AutoButtonColor = false,
 			}, { makeCorner(5), makeStroke(Color3.fromRGB(52, 52, 52), 1) })
-			button.Parent = page
+			button.Parent = root
 			create("TextLabel", {
 				BackgroundTransparency = 1,
 				Position = UDim2.fromOffset(10, 0),
@@ -552,14 +765,16 @@ local function createWindow(config)
 				Font = Enum.Font.Gotham,
 				TextSize = 14,
 				TextXAlignment = Enum.TextXAlignment.Left,
-			}).Parent = button
+			}).Parent =
+				button
 			local indicator = create("Frame", {
 				BackgroundColor3 = state and theme or Color3.fromRGB(50, 50, 50),
 				Position = UDim2.new(1, -31, 0.5, -10),
 				Size = UDim2.fromOffset(20, 20),
 			}, { makeCorner(4) })
 			indicator.Parent = button
-			controlMaid:Add(button)
+			makeSubLabel(root, subLabel, 39, 16)
+			controlMaid:Add(root)
 
 			local destroyed = false
 			local function setState(value, emit)
@@ -579,10 +794,19 @@ local function createWindow(config)
 			end))
 
 			return {
-				Set = function(_, value) setState(value, true) end,
-				Get = function() if destroyed then return nil end return state end,
+				Set = function(_, value)
+					setState(value, true)
+				end,
+				Get = function()
+					if destroyed then
+						return nil
+					end
+					return state
+				end,
 				Destroy = function()
-					if destroyed then return end
+					if destroyed then
+						return
+					end
 					destroyed = true
 					controlMaid:Cleanup()
 				end,
@@ -590,7 +814,7 @@ local function createWindow(config)
 		end
 
 		-- ---------- Dropdown ----------
-		function tab:Dropdown(text, options, default, callback)
+		function tab:Dropdown(text, options, default, callback, subLabel)
 			options = type(options) == "table" and options or {}
 			local selected = default
 			local foundDefault = false
@@ -606,12 +830,13 @@ local function createWindow(config)
 
 			local expanded = false
 			local destroyed = false
+			local hasSubLabel = subLabel ~= nil and tostring(subLabel) ~= ""
 			local controlMaid = newMaid()
 			tabMaid:Add(controlMaid)
 
 			local root = create("Frame", {
 				BackgroundColor3 = Color3.fromRGB(30, 30, 30),
-				Size = UDim2.new(1, -16, 0, 36),
+				Size = UDim2.new(1, -16, 0, hasSubLabel and 56 or 36),
 				ClipsDescendants = true,
 			}, { makeCorner(5), makeStroke(Color3.fromRGB(52, 52, 52), 1) })
 			root.Parent = page
@@ -632,7 +857,8 @@ local function createWindow(config)
 				Font = Enum.Font.Gotham,
 				TextSize = 14,
 				TextXAlignment = Enum.TextXAlignment.Left,
-			}).Parent = header
+			}).Parent =
+				header
 			local valueLabel = create("TextLabel", {
 				BackgroundTransparency = 1,
 				Position = UDim2.new(0.5, 0, 0, 0),
@@ -653,13 +879,14 @@ local function createWindow(config)
 			local list = create("ScrollingFrame", {
 				BackgroundColor3 = Color3.fromRGB(20, 20, 20),
 				Position = UDim2.new(0, 5, 0, 40),
-				Size = UDim2.new(1, -10, 0, 100),
+				Size = UDim2.new(1, -10, 0, hasSubLabel and 80 or 100),
 				CanvasSize = UDim2.new(),
 				ScrollBarThickness = 2,
 				ScrollBarImageColor3 = theme,
 				BorderSizePixel = 0,
 			}, { listLayout, makeCorner(4) })
 			list.Parent = root
+			local subNote = makeSubLabel(root, subLabel, 125, 16)
 			bindCanvasSize(controlMaid, list, listLayout, 2)
 
 			local itemButtons = {}
@@ -678,7 +905,10 @@ local function createWindow(config)
 				selected = item
 				valueLabel.Text = tostring(item)
 				expanded = false
-				root.Size = UDim2.new(1, -16, 0, 36)
+				root.Size = UDim2.new(1, -16, 0, hasSubLabel and 56 or 36)
+				if subNote then
+					subNote.Position = UDim2.new(0, 10, 0, 39)
+				end
 				render()
 				safeCallback(callback, selected)
 			end
@@ -708,7 +938,11 @@ local function createWindow(config)
 					return
 				end
 				expanded = not expanded
-				root.Size = UDim2.new(1, -16, 0, expanded and 145 or 36)
+				root.Size =
+					UDim2.new(1, -16, 0, expanded and (hasSubLabel and 146 or 145) or (hasSubLabel and 56 or 36))
+				if subNote then
+					subNote.Position = UDim2.new(0, 10, 0, expanded and 125 or 39)
+				end
 			end))
 			render()
 
@@ -728,11 +962,15 @@ local function createWindow(config)
 					end
 				end,
 				Get = function()
-					if destroyed then return nil end
+					if destroyed then
+						return nil
+					end
 					return selected
 				end,
 				Destroy = function()
-					if destroyed then return end
+					if destroyed then
+						return
+					end
 					destroyed = true
 					controlMaid:Cleanup()
 				end,
@@ -740,7 +978,7 @@ local function createWindow(config)
 		end
 
 		-- ---------- Slider ----------
-		function tab:Slider(text, minimum, maximum, default, callback)
+		function tab:Slider(text, minimum, maximum, default, callback, subLabel)
 			minimum = tonumber(minimum) or 0
 			maximum = tonumber(maximum) or 100
 			if maximum < minimum then
@@ -754,12 +992,13 @@ local function createWindow(config)
 			local destroyed = false
 			local sliding = false
 			local lastCallback = 0
+			local hasSubLabel = subLabel ~= nil and tostring(subLabel) ~= ""
 			local controlMaid = newMaid()
 			tabMaid:Add(controlMaid)
 
 			local root = create("Frame", {
 				BackgroundColor3 = Color3.fromRGB(30, 30, 30),
-				Size = UDim2.new(1, -16, 0, 52),
+				Size = UDim2.new(1, -16, 0, hasSubLabel and 72 or 52),
 			}, { makeCorner(5), makeStroke(Color3.fromRGB(52, 52, 52), 1) })
 			root.Parent = page
 			create("TextLabel", {
@@ -771,7 +1010,8 @@ local function createWindow(config)
 				Font = Enum.Font.Gotham,
 				TextSize = 14,
 				TextXAlignment = Enum.TextXAlignment.Left,
-			}).Parent = root
+			}).Parent =
+				root
 
 			local valueBox = create("TextBox", {
 				BackgroundColor3 = Color3.fromRGB(15, 15, 15),
@@ -798,6 +1038,7 @@ local function createWindow(config)
 				Size = UDim2.new((value - minimum) / (maximum - minimum), 0, 1, 0),
 			}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
 			fill.Parent = track
+			makeSubLabel(root, subLabel, 51, 18)
 			controlMaid:Add(root)
 
 			local function setValue(newValue, emit, force)
@@ -824,21 +1065,33 @@ local function createWindow(config)
 			end
 
 			controlMaid:Add(track.InputBegan:Connect(function(input)
-				if input.UserInputType == Enum.UserInputType.MouseButton1
-					or input.UserInputType == Enum.UserInputType.Touch then
+				if
+					input.UserInputType == Enum.UserInputType.MouseButton1
+					or input.UserInputType == Enum.UserInputType.Touch
+				then
 					sliding = true
 					updateFromInput(input)
 				end
 			end))
 			controlMaid:Add(UserInputService.InputChanged:Connect(function(input)
-				if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement
-					or input.UserInputType == Enum.UserInputType.Touch) then
+				if
+					sliding
+					and (
+						input.UserInputType == Enum.UserInputType.MouseMovement
+						or input.UserInputType == Enum.UserInputType.Touch
+					)
+				then
 					updateFromInput(input)
 				end
 			end))
 			controlMaid:Add(UserInputService.InputEnded:Connect(function(input)
-				if sliding and (input.UserInputType == Enum.UserInputType.MouseButton1
-					or input.UserInputType == Enum.UserInputType.Touch) then
+				if
+					sliding
+					and (
+						input.UserInputType == Enum.UserInputType.MouseButton1
+						or input.UserInputType == Enum.UserInputType.Touch
+					)
+				then
 					sliding = false
 					safeCallback(callback, value)
 				end
@@ -853,13 +1106,19 @@ local function createWindow(config)
 			end))
 
 			return {
-				Set = function(_, newValue) setValue(newValue, true, true) end,
+				Set = function(_, newValue)
+					setValue(newValue, true, true)
+				end,
 				Get = function()
-					if destroyed then return nil end
+					if destroyed then
+						return nil
+					end
 					return value
 				end,
 				Destroy = function()
-					if destroyed then return end
+					if destroyed then
+						return
+					end
 					destroyed = true
 					controlMaid:Cleanup()
 				end,
@@ -869,25 +1128,18 @@ local function createWindow(config)
 		return tab
 	end
 
-	-- ---------- Window Destroy ----------
-	function window:Destroy()
-		if self.destroyed then
-			return
-		end
-		self.destroyed = true
-		self.maid:Cleanup()
-		if activeWindow == self then
-			activeWindow = nil
-		end
-	end
-
 	activeWindow = window
+	activeWindowDisposer = function()
+		disposeWindow(window)
+	end
 	return window
 end
 
 function Library:Window(config)
 	if activeWindow and not activeWindow.destroyed then
-		activeWindow:Destroy()
+		if activeWindowDisposer then
+			activeWindowDisposer()
+		end
 	end
 	return createWindow(config)
 end
