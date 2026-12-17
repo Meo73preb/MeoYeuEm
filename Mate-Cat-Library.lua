@@ -1,6 +1,7 @@
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
+local TextService = game:GetService("TextService")
 
 local Library = {}
 Library.Version = "1.1"
@@ -8,7 +9,15 @@ Library.Version = "1.1"
 local activeWindow
 local activeWindowDisposer
 local GUI_NAMES = { "MateCatLibraryGui", "MateCatLibraryNotifications" }
-local gethuiFunction = gethui or get_hidden_gui
+
+local function missing(expectedType, value, fallback)
+	if type(value) == expectedType then
+		return value
+	end
+	return fallback
+end
+
+local gethuiFunction = missing("function", gethui or get_hidden_gui)
 
 local function clamp(value, minimum, maximum)
 	value = tonumber(value) or minimum
@@ -353,7 +362,6 @@ local function createWindow(config)
 	maid:Add(floatButton.Activated:Connect(function()
 		if not window.destroyed then
 			main.Visible = not main.Visible
-			refreshTabBindings()
 		end
 	end))
 
@@ -415,35 +423,49 @@ local function createWindow(config)
 	})
 	notificationContainer.Parent = notificationGui
 	local notificationsByContent = {}
+	local notificationRecords = {}
 
 	local function forgetNotification(key, card)
-		if key and notificationsByContent[key] == card then
+		local record = notificationRecords[card]
+		if key and notificationsByContent[key] == record then
 			notificationsByContent[key] = nil
 		end
-		maid:Remove(card)
-		if card and card.Parent then
+		if record then
+			notificationRecords[card] = nil
+			maid:Remove(record.maid)
+			record.maid:Cleanup()
+		elseif card and card.Parent then
 			card:Destroy()
 		end
 	end
 
-	local function scheduleNotificationExpiry(key, card)
-		local remaining = math.max(0, (card:GetAttribute("MateCatExpiresAt") or os.clock()) - os.clock())
-		local generation = (card:GetAttribute("MateCatTimerGeneration") or 0) + 1
-		card:SetAttribute("MateCatTimerGeneration", generation)
+	local function scheduleNotificationExpiry(record)
+		if record.timer then
+			record.maid:Remove(record.timer)
+			pcall(task.cancel, record.timer)
+			record.timer = nil
+		end
+		local remaining = math.max(0, record.expiresAt - os.clock())
+		record.generation = record.generation + 1
+		local generation = record.generation
 		local timer
 		timer = task.delay(remaining, function()
-			maid:Remove(timer)
-			if not card.Parent or card:GetAttribute("MateCatTimerGeneration") ~= generation then
+			record.maid:Remove(timer)
+			if record.timer == timer then
+				record.timer = nil
+			end
+			if not record.card.Parent or record.generation ~= generation then
 				return
 			end
-			local left = (card:GetAttribute("MateCatExpiresAt") or os.clock()) - os.clock()
+			local left = record.expiresAt - os.clock()
 			if left > 0 then
-				scheduleNotificationExpiry(key, card)
+				scheduleNotificationExpiry(record)
 			else
-				forgetNotification(key, card)
+				forgetNotification(record.key, record.card)
 			end
 		end)
-		maid:Add(timer)
+		record.timer = timer
+		record.maid:Add(timer)
 	end
 
 	function window:Notify(title, description, duration)
@@ -461,16 +483,15 @@ local function createWindow(config)
 			.. descriptionText
 		local now = os.clock()
 		local existing = notificationsByContent[contentKey]
-		if existing and existing.Parent then
-			local oldExpiry = existing:GetAttribute("MateCatExpiresAt") or now
-			if oldExpiry - now < lifetime - 0.01 then
-				existing:SetAttribute("MateCatExpiresAt", now + lifetime)
-				scheduleNotificationExpiry(contentKey, existing)
+		if existing and existing.card.Parent then
+			if existing.expiresAt - now < lifetime then
+				existing.expiresAt = now + lifetime
+				scheduleNotificationExpiry(existing)
 			end
-			return existing
+			return existing.card
 		end
 		if existing then
-			notificationsByContent[contentKey] = nil
+			forgetNotification(contentKey, existing.card)
 		end
 		local cards = {}
 		for _, child in ipairs(notificationContainer:GetChildren()) do
@@ -480,7 +501,8 @@ local function createWindow(config)
 		end
 		while #cards >= 8 do
 			local oldest = cards[1]
-			forgetNotification(oldest:GetAttribute("MateCatContentKey"), oldest)
+			local oldRecord = notificationRecords[oldest]
+			forgetNotification(oldRecord and oldRecord.key, oldest)
 			table.remove(cards, 1)
 		end
 
@@ -513,11 +535,19 @@ local function createWindow(config)
 				TextYAlignment = Enum.TextYAlignment.Top,
 			}),
 		})
-		card:SetAttribute("MateCatContentKey", contentKey)
-		card:SetAttribute("MateCatExpiresAt", now + lifetime)
 		card.Parent = notificationContainer
-		notificationsByContent[contentKey] = card
-		maid:Add(card)
+		local record = {
+			card = card,
+			key = contentKey,
+			maid = newMaid(),
+			expiresAt = now + lifetime,
+			generation = 0,
+			timer = nil,
+		}
+		notificationRecords[card] = record
+		notificationsByContent[contentKey] = record
+		maid:Add(record.maid)
+		record.maid:Add(card)
 		local closeButton = create("TextButton", {
 			Name = "Close",
 			BackgroundTransparency = 1,
@@ -530,10 +560,10 @@ local function createWindow(config)
 			AutoButtonColor = false,
 		})
 		closeButton.Parent = card
-		maid:Add(closeButton.Activated:Connect(function()
+		record.maid:Add(closeButton.Activated:Connect(function()
 			forgetNotification(contentKey, card)
 		end))
-		scheduleNotificationExpiry(contentKey, card)
+		scheduleNotificationExpiry(record)
 		return card
 	end
 
@@ -563,25 +593,21 @@ local function createWindow(config)
 			HorizontalAlignment = Enum.HorizontalAlignment.Center,
 			SortOrder = Enum.SortOrder.LayoutOrder,
 		})
-		local page = create(
-			"ScrollingFrame",
-			{
-				BackgroundTransparency = 1,
-				Size = UDim2.new(1, 0, 1, 0),
-				CanvasSize = UDim2.new(),
-				ScrollBarThickness = 3,
-				ScrollBarImageColor3 = theme,
-				BorderSizePixel = 0,
-				Visible = false,
-			},
-			{
-				pageLayout,
-				create("UIPadding", {
-					PaddingTop = UDim.new(0, 8),
-					PaddingBottom = UDim.new(0, 8),
-				}),
-			}
-		)
+		local page = create("ScrollingFrame", {
+			BackgroundTransparency = 1,
+			Size = UDim2.new(1, 0, 1, 0),
+			CanvasSize = UDim2.new(),
+			ScrollBarThickness = 3,
+			ScrollBarImageColor3 = theme,
+			BorderSizePixel = 0,
+			Visible = false,
+		}, {
+			pageLayout,
+			create("UIPadding", {
+				PaddingTop = UDim.new(0, 8),
+				PaddingBottom = UDim.new(0, 8),
+			}),
+		})
 		page.Parent = pageContainer
 		local refreshPage = bindCanvasSize(tabMaid, page, pageLayout, 16)
 		tabMaid:Add(tabButton)
@@ -681,6 +707,14 @@ local function createWindow(config)
 			return labelApi
 		end
 
+		local function getSubLabelHeight(text)
+			if text == nil or tostring(text) == "" then
+				return 0
+			end
+			local bounds = TextService:GetTextSize(tostring(text), 11, Enum.Font.Gotham, Vector2.new(330, 10000))
+			return math.max(16, math.ceil(bounds.Y) + 2)
+		end
+
 		local function makeSubLabel(parent, text, y, height)
 			if text == nil or tostring(text) == "" then
 				return nil
@@ -704,12 +738,11 @@ local function createWindow(config)
 
 		-- ---------- Button ----------
 		function tab:Button(text, callback, subLabel)
-			local controlMaid = newMaid()
-			tabMaid:Add(controlMaid)
 			local hasSubLabel = subLabel ~= nil and tostring(subLabel) ~= ""
+			local noteHeight = getSubLabelHeight(subLabel)
 			local root = create("Frame", {
 				BackgroundTransparency = 1,
-				Size = UDim2.new(1, -16, 0, hasSubLabel and 56 or 36),
+				Size = UDim2.new(1, -16, 0, hasSubLabel and (41 + noteHeight) or 36),
 			})
 			root.Parent = page
 			local button = create("TextButton", {
@@ -722,8 +755,8 @@ local function createWindow(config)
 				AutoButtonColor = false,
 			}, { makeCorner(5), makeStroke(Color3.fromRGB(52, 52, 52), 1) })
 			button.Parent = root
-			makeSubLabel(root, subLabel, 39, 16)
-			controlMaid:Add(root)
+			makeSubLabel(root, subLabel, 39, noteHeight)
+			tabMaid:Add(root)
 			tabMaid:Add(button.Activated:Connect(function()
 				if window.destroyed then
 					return
@@ -743,9 +776,10 @@ local function createWindow(config)
 			local controlMaid = newMaid()
 			tabMaid:Add(controlMaid)
 			local hasSubLabel = subLabel ~= nil and tostring(subLabel) ~= ""
+			local noteHeight = getSubLabelHeight(subLabel)
 			local root = create("Frame", {
 				BackgroundTransparency = 1,
-				Size = UDim2.new(1, -16, 0, hasSubLabel and 56 or 36),
+				Size = UDim2.new(1, -16, 0, hasSubLabel and (41 + noteHeight) or 36),
 			})
 			root.Parent = page
 
@@ -773,7 +807,7 @@ local function createWindow(config)
 				Size = UDim2.fromOffset(20, 20),
 			}, { makeCorner(4) })
 			indicator.Parent = button
-			makeSubLabel(root, subLabel, 39, 16)
+			makeSubLabel(root, subLabel, 39, noteHeight)
 			controlMaid:Add(root)
 
 			local destroyed = false
@@ -831,12 +865,15 @@ local function createWindow(config)
 			local expanded = false
 			local destroyed = false
 			local hasSubLabel = subLabel ~= nil and tostring(subLabel) ~= ""
+			local noteHeight = getSubLabelHeight(subLabel)
+			local collapsedHeight = hasSubLabel and (41 + noteHeight) or 36
+			local expandedHeight = hasSubLabel and (127 + noteHeight) or 145
 			local controlMaid = newMaid()
 			tabMaid:Add(controlMaid)
 
 			local root = create("Frame", {
 				BackgroundColor3 = Color3.fromRGB(30, 30, 30),
-				Size = UDim2.new(1, -16, 0, hasSubLabel and 56 or 36),
+				Size = UDim2.new(1, -16, 0, collapsedHeight),
 				ClipsDescendants = true,
 			}, { makeCorner(5), makeStroke(Color3.fromRGB(52, 52, 52), 1) })
 			root.Parent = page
@@ -886,7 +923,7 @@ local function createWindow(config)
 				BorderSizePixel = 0,
 			}, { listLayout, makeCorner(4) })
 			list.Parent = root
-			local subNote = makeSubLabel(root, subLabel, 125, 16)
+			local subNote = makeSubLabel(root, subLabel, 125, noteHeight)
 			bindCanvasSize(controlMaid, list, listLayout, 2)
 
 			local itemButtons = {}
@@ -905,7 +942,7 @@ local function createWindow(config)
 				selected = item
 				valueLabel.Text = tostring(item)
 				expanded = false
-				root.Size = UDim2.new(1, -16, 0, hasSubLabel and 56 or 36)
+				root.Size = UDim2.new(1, -16, 0, collapsedHeight)
 				if subNote then
 					subNote.Position = UDim2.new(0, 10, 0, 39)
 				end
@@ -938,8 +975,7 @@ local function createWindow(config)
 					return
 				end
 				expanded = not expanded
-				root.Size =
-					UDim2.new(1, -16, 0, expanded and (hasSubLabel and 146 or 145) or (hasSubLabel and 56 or 36))
+				root.Size = UDim2.new(1, -16, 0, expanded and expandedHeight or collapsedHeight)
 				if subNote then
 					subNote.Position = UDim2.new(0, 10, 0, expanded and 125 or 39)
 				end
@@ -993,12 +1029,13 @@ local function createWindow(config)
 			local sliding = false
 			local lastCallback = 0
 			local hasSubLabel = subLabel ~= nil and tostring(subLabel) ~= ""
+			local noteHeight = getSubLabelHeight(subLabel)
 			local controlMaid = newMaid()
 			tabMaid:Add(controlMaid)
 
 			local root = create("Frame", {
 				BackgroundColor3 = Color3.fromRGB(30, 30, 30),
-				Size = UDim2.new(1, -16, 0, hasSubLabel and 72 or 52),
+				Size = UDim2.new(1, -16, 0, hasSubLabel and (53 + noteHeight) or 52),
 			}, { makeCorner(5), makeStroke(Color3.fromRGB(52, 52, 52), 1) })
 			root.Parent = page
 			create("TextLabel", {
@@ -1038,7 +1075,7 @@ local function createWindow(config)
 				Size = UDim2.new((value - minimum) / (maximum - minimum), 0, 1, 0),
 			}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
 			fill.Parent = track
-			makeSubLabel(root, subLabel, 51, 18)
+			makeSubLabel(root, subLabel, 51, noteHeight)
 			controlMaid:Add(root)
 
 			local function setValue(newValue, emit, force)
